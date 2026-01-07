@@ -438,6 +438,8 @@ const loadPage = async() =>{
         }
         else{
             document.querySelector(".createAcc").remove()
+            // const UserWelcomeDisplayName = document.getElementById("UserWelcomeDisplayName")
+            // UserWelcomeDisplayName.innerHTML = userCred.signUserName
         }
     }, 3000);
 }
@@ -456,8 +458,6 @@ await get(ref(db, `Users/obj/${window.userPath}/userCredentials/obj`))
     if (output.exists()) {
         userCred = output.val()
     }
-    const UserWelcomeDisplayName = document.getElementById("UserWelcomeDisplayName")
-    UserWelcomeDisplayName.innerHTML = userCred.signUserName
 })
 window.useUser = async() =>{
     if ((usernameGet != undefined && getUser == undefined) || (usernameGet != undefined && getUser.signUserName != usernameGet)) {
