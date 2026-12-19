@@ -112,7 +112,7 @@ const createWindow = (app) => {
     })()
     layer.appendChild(el)
 
-    const win = { id: app.id, el, app, maximized: false, rect: null, state: "normal", cleanups: [] }
+    const win = { id: app.id, el, app, maximized: false, snap: null, rect: null, state: "normal", cleanups: [] }
     win.onCleanup = (fn) => win.cleanups.push(fn)
     const body = el.querySelector(".tw-body")
     const bar = el.querySelector(".tw-bar")
@@ -123,39 +123,112 @@ const createWindow = (app) => {
         el.style.zIndex = ++W.z
     }
 
+    const snapRect = (zone) => {
+        const top = headerBottom()
+        const fullW = window.innerWidth
+        const fullH = Math.max(300, window.innerHeight - top)
+        if (zone === "max") return { left: 0, top, width: fullW, height: fullH }
+        const half = Math.round(fullW / 2)
+        if (zone === "left") return { left: 0, top, width: half, height: fullH }
+        return { left: half, top, width: fullW - half, height: fullH }
+    }
+
+    const applyRect = (rect, animate) => {
+        if (animate && prefs.motion) {
+            el.classList.add("tw-anim")
+            clearTimeout(win.animTimer)
+            win.animTimer = setTimeout(() => el.classList.remove("tw-anim"), 280)
+        }
+        el.style.left = rect.left + "px"
+        el.style.top = rect.top + "px"
+        el.style.width = rect.width + "px"
+        el.style.height = rect.height + "px"
+    }
+
+    const clearSnap = () => {
+        el.classList.remove("is-max", "is-snap")
+        win.maximized = false
+        win.snap = null
+    }
+
+    const snapTo = (zone) => {
+        clearSnap()
+        if (zone === "max") {
+            win.maximized = true
+            el.classList.add("is-max")
+        } else {
+            win.snap = zone
+            el.classList.add("is-snap")
+        }
+        applyRect(snapRect(zone), true)
+    }
+
+    const snapZoneAt = (x, y) => {
+        if (y <= 8) return "max"
+        if (x <= 8) return "left"
+        if (x >= window.innerWidth - 8) return "right"
+        return null
+    }
+
+    const ghostZone = (zone) => {
+        let node = document.getElementById("tw-snap-ghost")
+        if (!zone) {
+            if (node) node.classList.remove("is-on")
+            return
+        }
+        if (!node) {
+            node = document.createElement("div")
+            node.id = "tw-snap-ghost"
+            node.className = "tw-snap-ghost"
+            layer.insertBefore(node, layer.firstChild)
+        }
+        const r = snapRect(zone)
+        node.style.left = r.left + "px"
+        node.style.top = r.top + "px"
+        node.style.width = r.width + "px"
+        node.style.height = r.height + "px"
+        node.classList.add("is-on")
+    }
+
     const minimize = () => {
         win.state = "min"
-        el.classList.add("is-min")
         document.dispatchEvent(new CustomEvent("tw:windows"))
+        if (!prefs.motion) {
+            el.classList.add("is-min")
+            return
+        }
+        el.classList.add("is-minning")
+        clearTimeout(win.minTimer)
+        win.minTimer = setTimeout(() => {
+            el.classList.remove("is-minning")
+            el.classList.add("is-min")
+        }, 170)
     }
 
     const restore = () => {
+        const hidden = el.classList.contains("is-min") || el.classList.contains("is-minning")
+        clearTimeout(win.minTimer)
         win.state = "normal"
-        el.classList.remove("is-min")
+        el.classList.remove("is-min", "is-minning")
+        if (hidden && prefs.motion) {
+            el.style.animation = "none"
+            void el.offsetWidth
+            el.style.animation = ""
+        }
         focus()
         document.dispatchEvent(new CustomEvent("tw:windows"))
     }
 
     const toggleMax = () => {
-        if (win.maximized) {
-            win.maximized = false
-            el.classList.remove("is-max")
-            if (win.rect) {
-                el.style.left = win.rect.left + "px"
-                el.style.top = win.rect.top + "px"
-                el.style.width = win.rect.width + "px"
-                el.style.height = win.rect.height + "px"
-            }
+        if (win.maximized || win.snap) {
+            const prev = win.rect
+            clearSnap()
+            if (prev) applyRect(prev, true)
             return
         }
         const r = el.getBoundingClientRect()
         win.rect = { left: r.left, top: r.top, width: r.width, height: r.height }
-        win.maximized = true
-        el.classList.add("is-max")
-        el.style.left = "0px"
-        el.style.top = headerBottom() + "px"
-        el.style.width = window.innerWidth + "px"
-        el.style.height = Math.max(300, window.innerHeight - headerBottom()) + "px"
+        snapTo("max")
     }
 
     const close = () => {
@@ -174,6 +247,10 @@ const createWindow = (app) => {
     win.focus = focus
     win.restore = restore
     win.close = close
+    win.reflow = () => {
+        if (win.maximized) applyRect(snapRect("max"), false)
+        else if (win.snap) applyRect(snapRect(win.snap), false)
+    }
 
     el.addEventListener("pointerdown", focus)
 
@@ -186,26 +263,51 @@ const createWindow = (app) => {
     })
 
     bar.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || ev.target.closest(".tw-btn") || win.maximized) return
+        if (ev.button !== 0 || ev.target.closest(".tw-btn")) return
+        if (win.maximized || win.snap) {
+            const prev = win.rect
+            clearSnap()
+            el.classList.remove("tw-anim")
+            if (prev) {
+                el.style.width = prev.width + "px"
+                el.style.height = prev.height + "px"
+                el.style.left = Math.round(Math.min(Math.max(ev.clientX - prev.width / 2, 8), window.innerWidth - prev.width - 8)) + "px"
+                el.style.top = Math.max(headerBottom(), ev.clientY - 21) + "px"
+            }
+        }
         const rect = el.getBoundingClientRect()
         const startX = ev.clientX
         const startY = ev.clientY
-        let snap = false
+        let zone = null
         bar.setPointerCapture(ev.pointerId)
         const move = (moveEv) => {
             const nx = Math.min(Math.max(rect.left + moveEv.clientX - startX, -rect.width + 140), window.innerWidth - 140)
             const ny = Math.min(Math.max(rect.top + moveEv.clientY - startY, headerBottom()), window.innerHeight - 70)
             el.style.left = nx + "px"
             el.style.top = ny + "px"
-            snap = moveEv.clientY <= 6
+            const next = snapZoneAt(moveEv.clientX, moveEv.clientY)
+            if (next !== zone) {
+                zone = next
+                ghostZone(zone)
+            }
         }
-        const up = () => {
+        const up = (upEv) => {
+            const target = snapZoneAt(upEv.clientX, upEv.clientY)
+            finish()
+            if (!target) return
+            win.rect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+            snapTo(target)
+        }
+        const cancel = () => finish()
+        const finish = () => {
             bar.removeEventListener("pointermove", move)
             bar.removeEventListener("pointerup", up)
-            if (snap) toggleMax()
+            bar.removeEventListener("pointercancel", cancel)
+            ghostZone(null)
         }
         bar.addEventListener("pointermove", move)
         bar.addEventListener("pointerup", up)
+        bar.addEventListener("pointercancel", cancel)
     })
 
     const grip = el.querySelector(".tw-resize")
@@ -1471,6 +1573,253 @@ const APPS = {
     terminal: { id: "terminal", title: "Terminal", icon: ICO.terminal, w: 840, h: 520, render: renderTerminal }
 }
 
+const rgbToHsl = (r, g, b) => {
+    r /= 255; g /= 255; b /= 255
+    const max = Math.max(r, g, b)
+    const min = Math.min(r, g, b)
+    const l = (max + min) / 2
+    const d = max - min
+    if (!d) return [0, 0, l]
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+    let h
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6
+    else if (max === g) h = ((b - r) / d + 2) / 6
+    else h = ((r - g) / d + 4) / 6
+    return [Math.round(h * 360), Math.round(s * 100), Math.round(l * 100)]
+}
+
+const hslToCss = (h, s, l) => `hsl(${Math.round(h)} ${Math.round(s)}% ${Math.round(l)}%)`
+
+const Ambient = {
+    node: null,
+    last: "",
+    attach() {
+        if (this.node) return
+        const node = document.createElement("div")
+        node.id = "tw-ambient"
+        document.body.insertBefore(node, document.body.firstChild)
+        this.node = node
+        this.sync()
+        if (typeof MutationObserver === "function") {
+            new MutationObserver(() => this.sync()).observe(document.body, { attributes: true, attributeFilter: ["style", "class"] })
+        }
+    },
+    currentSrc() {
+        const bg = getComputedStyle(document.body).backgroundImage || ""
+        const match = bg.match(/url\("?([^"\)]+)"?\)/)
+        return match ? match[1] : ""
+    },
+    sync() {
+        const src = this.currentSrc()
+        if (!src || src === this.last) return
+        this.last = src
+        const img = new Image()
+        img.crossOrigin = "anonymous"
+        img.onload = () => this.tint(img)
+        img.onerror = () => this.tint(null)
+        img.src = src
+    },
+    tint(img) {
+        let main = "#3b5bdb"
+        let alt = "#7c3aed"
+        if (img) {
+            try {
+                const canvas = document.createElement("canvas")
+                canvas.width = 48
+                canvas.height = 27
+                const ctx = canvas.getContext("2d")
+                ctx.drawImage(img, 0, 0, 48, 27)
+                const data = ctx.getImageData(0, 0, 48, 27).data
+                let r = 0
+                let g = 0
+                let b = 0
+                let n = 0
+                for (let i = 0; i < data.length; i += 4) {
+                    r += data[i]
+                    g += data[i + 1]
+                    b += data[i + 2]
+                    n++
+                }
+                const [h, s] = rgbToHsl(r / n, g / n, b / n)
+                main = hslToCss(h, Math.min(78, Math.max(44, s)), 56)
+                alt = hslToCss((h + 58) % 360, Math.min(74, Math.max(38, s)), 50)
+            } catch (err) {
+                main = "#3b5bdb"
+                alt = "#7c3aed"
+            }
+        }
+        document.documentElement.style.setProperty("--amb-1", main)
+        document.documentElement.style.setProperty("--amb-2", alt)
+    }
+}
+
+const PAL_ICO = {
+    dock: svg('<rect x="3" y="4" width="18" height="15" rx="3"/><path d="M3 15h18"/><path d="M8 19v2M12 19v2M16 19v2"/>'),
+    motion: svg('<path d="M3 12h4l3-7 4 14 3-6h4"/>'),
+    accent: svg('<circle cx="12" cy="12" r="8"/><path d="M12 4v16"/>')
+}
+
+const Palette = {
+    node: null,
+    input: null,
+    list: null,
+    rows: [],
+    at: 0,
+    build() {
+        if (this.node) return
+        const node = document.createElement("div")
+        node.id = "tw-palette"
+        node.className = "pal"
+        node.innerHTML = `
+            <div class="pal-panel" role="dialog" aria-label="Command palette">
+                <div class="pal-head">
+                    ${svg('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/>')}
+                    <input class="pal-input" placeholder="Search apps and actions" spellcheck="false" autocomplete="off">
+                    <kbd class="pal-kbd">esc</kbd>
+                </div>
+                <div class="pal-list" role="listbox"></div>
+                <div class="pal-foot">
+                    <span><kbd>enter</kbd> run</span>
+                    <span><kbd>up</kbd><kbd>down</kbd> browse</span>
+                    <span><kbd>ctrl</kbd><kbd>k</kbd> toggle</span>
+                </div>
+            </div>
+        `
+        document.body.appendChild(node)
+        this.node = node
+        this.input = node.querySelector(".pal-input")
+        this.list = node.querySelector(".pal-list")
+        node.addEventListener("pointerdown", (ev) => {
+            if (ev.target === node) this.close()
+            else if (document.activeElement !== this.input) this.input.focus()
+        })
+        this.input.addEventListener("input", () => this.render())
+        this.input.addEventListener("keydown", (ev) => {
+            if (ev.key === "ArrowDown") {
+                ev.preventDefault()
+                this.step(1)
+            } else if (ev.key === "ArrowUp") {
+                ev.preventDefault()
+                this.step(-1)
+            } else if (ev.key === "Enter") {
+                ev.preventDefault()
+                this.run()
+            } else if (ev.key === "Escape") {
+                ev.preventDefault()
+                this.close()
+            }
+        })
+        this.list.addEventListener("click", (ev) => {
+            const row = ev.target.closest("[data-row]")
+            if (!row) return
+            this.at = Number(row.dataset.row)
+            this.run()
+        })
+        this.list.addEventListener("pointermove", (ev) => {
+            const row = ev.target.closest("[data-row]")
+            if (!row) return
+            const idx = Number(row.dataset.row)
+            if (idx === this.at) return
+            this.at = idx
+            this.paint()
+        })
+        document.addEventListener("keydown", (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
+                ev.preventDefault()
+                this.toggle()
+            } else if (ev.key === "Escape" && this.isOpen()) {
+                this.close()
+            }
+        })
+    },
+    isOpen() {
+        return !!this.node && this.node.classList.contains("is-on")
+    },
+    toggle() {
+        if (this.isOpen()) this.close()
+        else this.open()
+    },
+    open() {
+        this.build()
+        this.at = 0
+        this.input.value = ""
+        this.render()
+        this.node.classList.add("is-on")
+        this.input.focus()
+        requestAnimationFrame(() => {
+            if (this.isOpen() && document.activeElement !== this.input) this.input.focus()
+        })
+    },
+    close() {
+        if (!this.node) return
+        this.node.classList.remove("is-on")
+        this.input.blur()
+    },
+    items() {
+        const acc = ACCENTS.find((a) => a.hex.toLowerCase() === String(prefs.accent).toLowerCase())
+        const next = ACCENTS[(ACCENTS.indexOf(acc) + 1) % ACCENTS.length]
+        const actions = [
+            { label: "Gallery", hint: "Photos and clips", group: "Apps", icon: ICO.gallery, run: () => OS.open("gallery") },
+            { label: "Camera", hint: "Capture from the webcam", group: "Apps", icon: ICO.camera, run: () => OS.open("camera") },
+            { label: "Terminal", hint: "Run shell commands", group: "Apps", icon: ICO.terminal, run: () => OS.open("terminal") },
+            { label: "All apps", hint: "Open the app menu", group: "System", icon: ICO.launcher, run: () => { if (typeof window.menu === "function") window.menu() } },
+            { label: "Settings", hint: "Appearance, dock and accent", group: "System", icon: ICO.settings, run: () => { if (typeof window.settings === "function") window.settings() } },
+            { label: prefs.dock ? "Hide dock" : "Show dock", hint: "Toggle the dock bar", group: "Actions", icon: PAL_ICO.dock, run: () => { prefs.dock = !prefs.dock; savePrefs(); applyPrefs() } },
+            { label: prefs.motion ? "Reduce motion" : "Restore motion", hint: "Toggle window animations", group: "Actions", icon: PAL_ICO.motion, run: () => { prefs.motion = !prefs.motion; savePrefs(); applyPrefs() } },
+            { label: "Cycle accent", hint: "Next colour: " + next.name, group: "Actions", icon: PAL_ICO.accent, run: () => { prefs.accent = next.hex; savePrefs(); applyPrefs() } },
+            { label: "Close all windows", hint: "Clear the desktop", group: "Actions", icon: ICO.close, run: () => Array.from(W.wins.values()).forEach((w) => w.close()) }
+        ]
+        const open = Array.from(W.wins.values()).map((w) => ({
+            label: w.app.title,
+            hint: "Jump to open window",
+            group: "Windows",
+            icon: w.app.icon,
+            run: () => w.restore()
+        }))
+        return open.concat(actions)
+    },
+    render() {
+        const q = this.input.value.trim().toLowerCase()
+        const scored = this.items().map((item) => {
+            if (!q) return { item, score: 0 }
+            const hay = (item.label + " " + item.hint + " " + item.group).toLowerCase()
+            const idx = hay.indexOf(q)
+            if (idx === -1) return null
+            return { item, score: idx + (item.label.toLowerCase().startsWith(q) ? 0 : 6) }
+        }).filter(Boolean).sort((a, b) => a.score - b.score)
+        this.rows = scored.map((s) => s.item)
+        if (this.at >= this.rows.length) this.at = Math.max(0, this.rows.length - 1)
+        if (!this.rows.length) {
+            this.list.innerHTML = '<div class="pal-empty">Nothing matches that search</div>'
+            return
+        }
+        this.list.innerHTML = this.rows.map((item, i) => `
+            <button class="pal-row${i === this.at ? " is-sel" : ""}" data-row="${i}" role="option">
+                <span class="pal-row-ico">${item.icon}</span>
+                <span class="pal-row-text"><strong>${esc(item.label)}</strong><span>${esc(item.hint)}</span></span>
+                <span class="pal-row-group">${esc(item.group)}</span>
+            </button>`).join("")
+    },
+    paint() {
+        this.list.querySelectorAll("[data-row]").forEach((row) => {
+            row.classList.toggle("is-sel", Number(row.dataset.row) === this.at)
+        })
+        const active = this.list.querySelector(".is-sel")
+        if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest" })
+    },
+    step(delta) {
+        if (!this.rows.length) return
+        this.at = (this.at + delta + this.rows.length) % this.rows.length
+        this.paint()
+    },
+    run() {
+        const item = this.rows[this.at]
+        if (!item) return
+        this.close()
+        item.run()
+    }
+}
+
 const OS = {
     open(id) {
         const app = APPS[id]
@@ -1495,14 +1844,11 @@ const OS = {
         buildDock()
         injectSettingsSections()
         applyPrefs()
+        Ambient.attach()
+        Palette.build()
         Gallery.load()
         window.addEventListener("resize", () => {
-            W.wins.forEach((win) => {
-                if (win.maximized) {
-                    win.el.style.height = Math.max(300, window.innerHeight - headerBottom()) + "px"
-                    win.el.style.width = window.innerWidth + "px"
-                }
-            })
+            W.wins.forEach((win) => win.reflow())
         })
     }
 }
@@ -1544,6 +1890,26 @@ const buildDock = () => {
             btn.classList.toggle("is-open", !!win)
         })
     }
+
+    const buttons = Array.from(dock.querySelectorAll(".tw-dock-btn"))
+    const release = () => {
+        buttons.forEach((btn) => {
+            btn.style.removeProperty("--dock-scale")
+            btn.style.removeProperty("--dock-lift")
+        })
+    }
+    dock.addEventListener("pointermove", (ev) => {
+        if (!prefs.motion) return
+        buttons.forEach((btn) => {
+            const r = btn.getBoundingClientRect()
+            const dist = Math.abs(ev.clientX - (r.left + r.width / 2))
+            const falloff = Math.max(0, 1 - dist / 120)
+            btn.style.setProperty("--dock-scale", (1 + falloff * 0.24).toFixed(3))
+            btn.style.setProperty("--dock-lift", (-2 - falloff * 8).toFixed(1) + "px")
+        })
+    })
+    dock.addEventListener("pointerleave", release)
+    dock.addEventListener("pointercancel", release)
 
     document.addEventListener("tw:windows", sync)
     sync()
