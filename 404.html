@@ -3,15 +3,20 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Document</title>
+    <title>Tilux OS</title>
     <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="os-apps.css">
     <script>
-        window.userPath = window.location.pathname.replace(/^\//, '');
+        window.userPath = (function () {
+            var segment = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+            if (!segment || /\.(html?|php|js|json|css|txt)$/i.test(segment)) return '';
+            try { return decodeURIComponent(segment); } catch (error) { return segment; }
+        })();
     </script>
 </head>
 <body>
     <header id="header" class="headerOverall">
-        <div id="header" class="flexItem tenPixel">
+        <div id="headerInner" class="flexItem tenPixel">
             <div id="menu1" class="flexItem hoverWhite themeItemButton" onclick="menu()">
                 <div class="longLine"></div>
                 <div class="dot"></div>
@@ -152,7 +157,7 @@
     <div class="dialogue" id="dialogue">
         <div class="appProfile">
             <div class="img-parent">
-                <label for="appImgUpload"><img src="appImages/icons8-card-game-50.png" alt="" id="appImg"></label>
+                <label for="appImgUpload"><img src="appImages/card-game.png" alt="" id="appImg"></label>
                 <label for="appImgUpload"><img src="images/edit.png" alt="" id="editApps"></label>
                 <input type="file" name="" id="appImgUpload" style="display: none;" accept="images/*" onchange="appImageUpload()">
             </div>
@@ -288,7 +293,7 @@
     <div class="loginPage before">
         <div class="select-user" onclick="useUser()">
             <img src="images/user.png" alt="" id="welcomeImg">
-            <h2>Tilux</h2>
+            <h2 id="UserWelcomeDisplayName">Tilux</h2>
         </div>
     </div>
     <div class="createAcc">
@@ -309,4 +314,5 @@
     </div>
 </body>
 <script type="module" src="script.js"></script>
+<script type="module" src="os-apps.js"></script>
 </html>

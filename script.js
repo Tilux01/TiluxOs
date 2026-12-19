@@ -17,42 +17,105 @@ const databaseApp = initializeApp(firebaseConfig);
 const db = getDatabase(databaseApp)
 
 
-const usernameGet = window.userPath || undefined;
+const APP_ORIGIN = window.location.origin
+const rawUserPath = String(window.userPath || "").trim().replace(/^\/+|\/+$/g, "").split("/")[0]
+const usernameGet = /^[A-Za-z0-9._-]{1,32}$/.test(rawUserPath) ? rawUserPath.toLowerCase() : undefined
+window.userPath = usernameGet || ""
 const getUser = JSON.parse(localStorage.getItem("userCredential")) || undefined
-const path = window.location.pathname
-const username = path.split('/')[1]
 
-if(usernameGet){
+const escHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]))
+const safeUrl = (value) => /^https?:\/\//i.test(String(value ?? "").trim()) ? String(value).trim() : ""
+const safeImageSrc = (value) => {
+    const src = String(value ?? "").trim()
+    return /^(https:\/\/|data:image\/|[A-Za-z0-9_-]+\/)/i.test(src) ? src : ""
+}
+const SHA256_K = (() => {
+    const primes = []
+    for (let n = 2; primes.length < 64; n++) if (primes.every((p) => n % p !== 0)) primes.push(n)
+    return primes.map((p) => Math.floor(((Math.cbrt(p) - Math.floor(Math.cbrt(p))) * 4294967296)))
+})()
+const sha256Hex = (text) => {
+    const bytes = new TextEncoder().encode(text)
+    const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+    const len = bytes.length
+    const total = (((len + 9 + 63) >> 6) << 6)
+    const buffer = new Uint8Array(total)
+    buffer.set(bytes)
+    buffer[len] = 0x80
+    const bits = len * 8
+    for (let i = 0; i < 8; i++) buffer[total - 1 - i] = Math.floor(bits / 2 ** (8 * i)) & 0xff
+    const w = new Uint32Array(64)
+    for (let off = 0; off < total; off += 64) {
+        for (let i = 0; i < 16; i++) w[i] = (buffer[off + i * 4] << 24) | (buffer[off + i * 4 + 1] << 16) | (buffer[off + i * 4 + 2] << 8) | buffer[off + i * 4 + 3]
+        for (let i = 16; i < 64; i++) {
+            const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3)
+            const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10)
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0
+        }
+        let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7]
+        for (let i = 0; i < 64; i++) {
+            const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))
+            const ch = (e & f) ^ (~e & g)
+            const t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0
+            const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))
+            const maj = (a & b) ^ (a & c) ^ (b & c)
+            const t2 = (S0 + maj) >>> 0
+            hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0
+        }
+        h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0
+        h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0
+    }
+    return Array.from(h).map((value) => value.toString(16).padStart(8, "0")).join("")
+}
+const makeSalt = () => Array.from(crypto.getRandomValues(new Uint8Array(16))).map((byte) => byte.toString(16).padStart(2, "0")).join("")
+const hashPassword = async (password, salt) => {
+    const payload = `${salt}:${password}`
+    if (crypto.subtle) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload))
+        return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("")
+    }
+    return sha256Hex(payload)
+}
+const verifyPassword = async (password, credentials) => {
+    if (!credentials) return false
+    if (credentials.passwordHash && credentials.passwordSalt) return (await hashPassword(password, credentials.passwordSalt)) === credentials.passwordHash
+    if (credentials.signPassword) return String(password) === String(credentials.signPassword)
+    return false
+}
+const BLOCKED_HANDLERS = new Set(["alert", "confirm", "prompt", "eval", "fetch", "open", "print", "postMessage", "setTimeout", "setInterval", "setImmediate", "Function", "import", "require", "atob", "btoa", "write", "writeln", "assign", "replace", "exec", "compile", "call", "apply", "bind", "constructor", "XMLHttpRequest", "WebSocket", "Image", "Audio"])
+const sanitizeHTML = (html) => {
+    const holder = document.createElement("div")
+    holder.innerHTML = String(html ?? "")
+    holder.querySelectorAll("script,iframe,object,embed,link,meta,base,form,frame,frameset").forEach((node) => node.remove())
+    holder.querySelectorAll("*").forEach((node) => {
+        Array.from(node.attributes).forEach((attribute) => {
+            const name = attribute.name.toLowerCase()
+            const value = String(attribute.value || "")
+            const compact = value.replace(/\s+/g, "").toLowerCase()
+            const unsafeLink = (name === "href" || name === "src" || name === "xlink:href" || name === "action") && (compact.startsWith("javascript:") || compact.startsWith("data:text/html") || compact.startsWith("vbscript:"))
+            const handlerMatch = name.startsWith("on") ? value.trim().match(/^([A-Za-z_$][\w$]*)\(([^()<>;]|\([^()<>;]*\))*\)$/) : null
+            const unsafeHandler = name.startsWith("on") && (!handlerMatch || BLOCKED_HANDLERS.has(handlerMatch[1]))
+            if (name === "srcdoc" || unsafeLink || unsafeHandler) node.removeAttribute(attribute.name)
+        })
+    })
+    return holder.innerHTML
+}
+window.sanitizeHTML = sanitizeHTML
+
+if (usernameGet) {
     get(ref(db, `Users/obj/${usernameGet}/userCredentials/obj/signUserName`))
     .then((output)=>{
-        if(output.exists()){
-        }
-        else{
-            window.location.href = "https://tilux-os-93lt.vercel.app/"
+        if(!output.exists()){
+            window.location.href = `${APP_ORIGIN}/`
         }
     })
 }
 if (getUser != undefined) {
     if (usernameGet == undefined && getUser.signUserName) {
-        get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/signUserName`))
-        .then((output)=>{
-            if(output.exists()){
-                get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/uniqueId`))
-                .then((outputUnique)=>{
-                    if(output.exists()){
-                        if (outputUnique.val() == getUser.uniqueId) {
-                        window.location.href = window.location.href+getUser.signUserName
-                        }
-                        else{
-                            localStorage.removeItem("userCredential")
-                            window.location.href = "https://tilux-os-93lt.vercel.app/"
-                        }
-                    }
-                    else{
-                        localStorage.removeItem("userCredential")
-                        window.location.href = "https://tilux-os-93lt.vercel.app/"
-                    }
-                })
+        get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/uniqueId`))
+        .then((outputUnique)=>{
+            if(outputUnique.exists() && outputUnique.val() == getUser.uniqueId){
+                window.location.href = `${APP_ORIGIN}/${getUser.signUserName}`
             }
             else{
                 localStorage.removeItem("userCredential")
@@ -60,38 +123,26 @@ if (getUser != undefined) {
         })
     }
     else if (usernameGet && getUser.signUserName && usernameGet == getUser.signUserName) {
-        get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/signUserName`))
-        .then((output)=>{
-            if(output.exists()){
-                get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/uniqueId`))
-                .then((outputUnique)=>{
-                    if(output.exists()){
-                        if (outputUnique.val() == getUser.uniqueId) {}
-                        else{
-                            localStorage.removeItem("userCredential")
-                            window.location.href = "https://tilux-os-93lt.vercel.app/"
-                        }
-                    }
-                    else{
-                        localStorage.removeItem("userCredential")
-                        window.location.href = "https://tilux-os-93lt.vercel.app/"
-                    }
-                })
-            }
+        get(ref(db, `Users/obj/${getUser.signUserName}/userCredentials/obj/uniqueId`))
+        .then((outputUnique)=>{
+            if(outputUnique.exists() && outputUnique.val() == getUser.uniqueId){}
             else{
                 localStorage.removeItem("userCredential")
+                window.location.href = `${APP_ORIGIN}/`
             }
         })
     }
 }
 
 const welcomeImg = document.getElementById("welcomeImg")
-get(ref(db, `Users/obj/${usernameGet}/userCredentials/obj/signImage`))
-.then((output)=>{
-    if(output.exists()){
-        welcomeImg.src = output.val()
-    }
-})
+if (welcomeImg) {
+    get(ref(db, `Users/obj/${usernameGet}/userCredentials/obj/signImage`))
+    .then((output)=>{
+        if(output.exists()){
+            welcomeImg.src = safeImageSrc(output.val()) || "images/user.png"
+        }
+    })
+}
 
 
 const menu1 = document.getElementById("menu1")  
@@ -228,7 +279,7 @@ const loadPage = async() =>{
                     <label for="signImage">
                         <img src="images/user.png" alt="" id="signImagePreview">
                     </label>
-                    <input type="file" id="signImage" style="display: none;" accept="images/*" onchange="signImage()">
+                    <input type="file" id="signImage" style="display: none;" accept="image/*" onchange="signImage()">
                     <input type="text" placeholder="Full Name" id="signFullName">
                     <input type="text" placeholder="UserName" id="signUserName">
                     <input type="email" placeholder="Email" id="signEmail">
@@ -243,25 +294,52 @@ const loadPage = async() =>{
             window.logInNav = ()=>{
                 form.innerHTML = `
                     <div class="loginDialogue">
-                        <input type="text" placeholder=Username" id="logUserName">
+                        <input type="text" placeholder="Username" id="logUserName">
                         <input type="password" placeholder="password" id="logPassword">
-                        <small onclick="signUpNav()">Already have an account? Login</small>
+                        <small onclick="signUpNav()">Need an account? Sign up</small>
                         <button onclick="logInAcc()">Next</button> 
                     </div>
                 `
                 return
             }
-            window.logInAcc = () =>{
-                const logUserName = document.getElementById("logUserName").value
-                const logPassword = document.getElementById("logPassword").value
-                if (!logUserName) {
+            window.logInAcc = async () =>{
+                const logUserName = document.getElementById("logUserName")
+                const logPassword = document.getElementById("logPassword")
+                const userNameValue = logUserName.value.trim().toLowerCase()
+                const passwordValue = logPassword.value
+                if (!userNameValue) {
                     alert("username is required")
                 }
-                else if (!logPassword){
+                else if (!passwordValue){
                     alert("password is required")
                 }
+                else if (!/^[A-Za-z0-9._-]{1,32}$/.test(userNameValue)) {
+                    alert("Invalid username")
+                }
                 else{
-                    alert("welcome")
+                    logUserName.disabled = true
+                    logPassword.disabled = true
+                    const output = await get(ref(db, `Users/obj/${userNameValue}/userCredentials/obj`))
+                    if (!output.exists()) {
+                        logUserName.disabled = false
+                        logPassword.disabled = false
+                        alert("No account found for that username")
+                        return
+                    }
+                    const credentials = output.val()
+                    if (!(await verifyPassword(passwordValue, credentials))) {
+                        logUserName.disabled = false
+                        logPassword.disabled = false
+                        alert("Incorrect password")
+                        return
+                    }
+                    if (credentials.signPassword) {
+                        const passwordSalt = makeSalt()
+                        const passwordHash = await hashPassword(credentials.signPassword, passwordSalt)
+                        await update(ref(db, `Users/obj/${userNameValue}/userCredentials/obj`), { passwordHash, passwordSalt, signPassword: null })
+                    }
+                    localStorage.setItem("userCredential", JSON.stringify({ uniqueId: credentials.uniqueId, signUserName: userNameValue }))
+                    window.location.href = `${APP_ORIGIN}/${userNameValue}`
                 }
             }
             window.signImage = async()=>{
@@ -286,7 +364,7 @@ const loadPage = async() =>{
                 else if (signUserName.value.match(/\s/)) {
                     alert("No spacing allowed in username")
                 }
-                else if (!(signEmail.value.match(/^[A-Za-z0-9_-]{3,}@[A-Za-z]{2,}(\.[A-Za-z]{2,})+$/))) {
+                else if (!(signEmail.value.match(/^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z]{2,})+$/))) {
                     alert("Pls use a valid email")
                 }
                 else if (!signProfession.value) {
@@ -301,24 +379,25 @@ const loadPage = async() =>{
                 
                 else{
                     get(ref(db, `Users/obj/${signUserName.value.toLowerCase()}/userCredentials/obj/signUserName`))
-                    .then((output)=>{
+                    .then(async (output)=>{
                         if(output.exists()){
                             alert("Username is already taken")
                         }
                         else{
-                            const id = "abcdefghijklmnopqrstuvwxyz1234567890"
                             let uniqueId = "";
-                            for (let index = 0; index < 8; index++) {
-                                const unique = id[Math.floor(Math.random()*id.length)]
-                                uniqueId += unique
-                            }
+                            crypto.getRandomValues(new Uint8Array(8)).forEach((byte) => {
+                                uniqueId += "abcdefghijklmnopqrstuvwxyz1234567890"[byte % 36]
+                            })
+                            const passwordSalt = makeSalt()
+                            const passwordHash = await hashPassword(signPassword.value, passwordSalt)
                             awaitUseCredentials = {
                                 signImage: signImagePreview.src,
                                 signFullName: signFullName.value,
-                                signUserName: signUserName.value.toLowerCase(),
-                                signEmail: signEmail.value.toLowerCase(),
+                                signUserName: signUserName.value.trim().toLowerCase(),
+                                signEmail: signEmail.value.trim().toLowerCase(),
                                 signProfession: signProfession.value,
-                                signPassword: signPassword.value,
+                                passwordHash,
+                                passwordSalt,
                                 uniqueId
                             }
                             localStorageSet = {
@@ -327,17 +406,17 @@ const loadPage = async() =>{
                             }
                             form.innerHTML = `
                                 <img src="backgroundImages/loader.png" alt="" class="loader">
-                                <h2>Welcome,&nbsp;${awaitUseCredentials.signUserName}</h2>
+                                <h2>Welcome,&nbsp;${escHtml(awaitUseCredentials.signUserName)}</h2>
                                 <button id="proceed">Proceed</button>
                             `
                             const proceed = document.getElementById("proceed")
                             proceed.addEventListener("click",()=>{
                                 form.innerHTML = `
                                 <div class="showProf">
-                                        <img src="${awaitUseCredentials.signImage}" alt="">
+                                        <img src="${escHtml(awaitUseCredentials.signImage)}" alt="">
                                 </div>
                                     <h3>Term's & Privacy</h3>
-                                <p>Lorem ipsum dolor sit amet consectetur, adipisicing elit. Recusandae ipsum obcaecati facilis, repudiandae minima quisquam explicabo corrupti mollitia eum aperiam laborum delectus sunt? Temporibus facere aspernatur modi officia! Illo quae debitis dolorum aliquid delectus molestias id impedit repellendus. Voluptatem sapiente, ipsam quos aliquam dolor tempora quia cupiditate enim ad impedit.</p>
+                                <p>Tilux OS stores your account profile and desktop settings in your own space so the desktop loads the same way every time you sign in. Your password is never saved as readable text. Keep your username and password private, and do not upload anything you are not allowed to share. You can change your wallpaper, apps and settings at any time, and you can ask for your account to be removed whenever you want.</p>
                                 <button id="next">Next</button>
                                 `
                                 const next = document.getElementById("next")
@@ -350,8 +429,6 @@ const loadPage = async() =>{
                                         iconSize: "60px",
                                         taskbarPosition: "left",
                                         taskbarSize: "1",
-                                        theme: "#e9e1e1d7",
-                                        iconSize: "60px",
                                         wallPaper: "backgroundImages/background.png",
                                         wallPaperFit: "cover"
                                     }
@@ -427,7 +504,7 @@ const loadPage = async() =>{
                                     document.querySelector(".createAcc").style.animation = "slide 1s 1"
                                     setTimeout(() => {
                                         document.querySelector(".createAcc").remove()
-                                        window.location.href = window.location.href + awaitUseCredentials.signUserName
+                                        window.location.href = `${APP_ORIGIN}/${awaitUseCredentials.signUserName}`
                                     }, 1000);
                                 })
                             })
@@ -446,24 +523,25 @@ const loadPage = async() =>{
 
 
 let userDashBoard
-await get(ref(db, `Users/obj/${window.userPath}/TiluxDesktop/obj`))
-.then((output)=>{
-    if (output.exists()) {
-        userDashBoard = output.val()
-    }
-})
 let userCred;
-await get(ref(db, `Users/obj/${window.userPath}/userCredentials/obj`))
-.then((output)=>{
-    if (output.exists()) {
-        userCred = output.val()
-    }
-})
+if (usernameGet) {
+    await get(ref(db, `Users/obj/${usernameGet}/TiluxDesktop/obj`))
+    .then((output)=>{
+        if (output.exists()) {
+            userDashBoard = output.val()
+        }
+    })
+    await get(ref(db, `Users/obj/${usernameGet}/userCredentials/obj`))
+    .then((output)=>{
+        if (output.exists()) {
+            userCred = output.val()
+        }
+    })
+}
 window.useUser = async() =>{
-    if ((usernameGet != undefined && getUser == undefined) || (usernameGet != undefined && getUser.signUserName != usernameGet)) {
-        document.querySelector(".loginPage").remove()
-        document.getElementById("deselect").innerHTML = userDashBoard
-        let getItem;
+const mountDesktop = async () => {
+        document.getElementById("deselect").innerHTML = sanitizeHTML(userDashBoard)
+        let getItem = {}
         await get(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`))
         .then((output)=>{
             if (output.exists()) {
@@ -477,8 +555,12 @@ window.useUser = async() =>{
         fontApply(getItem.prefferedFont)
         themeApply(getItem.theme)
         iconSizeApply(getItem.iconSize)
-        setWallpaper(getItem.wallPaper)
+        applyWallpaper(getItem.wallPaper)
         setWallpaperFitApply(getItem.wallPaperFit)
+    }
+    if ((usernameGet != undefined && getUser == undefined) || (usernameGet != undefined && getUser.signUserName != usernameGet)) {
+        document.querySelector(".loginPage").remove()
+        await mountDesktop()
         document.querySelector('.settings').remove()
         document.querySelector(".dialogue").remove()
         document.querySelector("#editApps").remove()
@@ -492,44 +574,35 @@ window.useUser = async() =>{
         loginPage.innerHTML = `
             <div class="passPage">
                 <img src="backgroundImages/distributor-logo-kali-linux.svg" class="logo">
-                <h2>${userCred.signUserName}</h2>
+                <h2>${escHtml(userCred && userCred.signUserName ? userCred.signUserName : usernameGet || "")}</h2>
                 <input placeholder="password" autofocus id="passwordInput" type="password">
             </div>
         `
-        document.addEventListener("keypress", async(e)=>{
-            if (e.key == "Enter") {
-                const passwordInput = document.getElementById("passwordInput")
-                if(passwordInput.value == userCred.signPassword){
-                    document.querySelector(".loginPage").style.display = "none"
-                    document.getElementById("deselect").innerHTML = userDashBoard
-                    let getItem;
-                    await get(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`))
-                    .then((output)=>{
-                        if (output.exists()) {
-                            getItem = output.val()
-                        }
-                    })
-                    sideBarMap()
-                    allAppParentMap()
-                    fontSizeApply(getItem.fontSize)
-                    fontWeightApply(getItem.fontWeight)
-                    fontApply(getItem.prefferedFont)
-                    themeApply(getItem.theme)
-                    iconSizeApply(getItem.iconSize)
-                    setWallpaper(getItem.wallPaper)
-                    setWallpaperFitApply(getItem.wallPaperFit)
+        const unlock = async (event) => {
+            if (event.key != "Enter") return
+            const passwordInput = document.getElementById("passwordInput")
+            if (!passwordInput || !userCred) return
+            if (await verifyPassword(passwordInput.value, userCred)) {
+                if (userCred.signPassword) {
+                    const passwordSalt = makeSalt()
+                    const passwordHash = await hashPassword(userCred.signPassword, passwordSalt)
+                    await update(ref(db, `Users/obj/${window.userPath}/userCredentials/obj`), { passwordHash, passwordSalt, signPassword: null })
+                    userCred = { ...userCred, passwordHash, passwordSalt }
                 }
-                else{
-                    const passwordInput = document.getElementById("passwordInput")
-                    passwordInput.style.border = "2px solid red"
-                    passwordInput.style.animation = "shake 0.1s linear 4"
-                    setTimeout(() => {
-                        passwordInput.style.border = "2px solid rgba(255, 255, 255, 0.226)"
-                        passwordInput.style.animation = "s"
-                    }, 400);
-                }
+                document.removeEventListener("keydown", unlock)
+                document.querySelector(".loginPage").style.display = "none"
+                await mountDesktop()
             }
-        })
+            else{
+                passwordInput.style.border = "2px solid red"
+                passwordInput.style.animation = "shake 0.1s linear 4"
+                setTimeout(() => {
+                    passwordInput.style.border = "2px solid rgba(255, 255, 255, 0.226)"
+                    passwordInput.style.animation = "s"
+                }, 400);
+            }
+        }
+        document.addEventListener("keydown", unlock)
     }
 }
 
@@ -691,50 +764,52 @@ window.app = ()=>{
     document.querySelector(".toggleBar").classList.remove("show-bar")
 }
 
-let applicationsArray;
-get(ref(db, `Users/obj/${window.userPath}/appArray/obj`))
-.then((output)=>{
-    if (output.exists()) {
-        applicationsArray = output.val()
-    }
-})
-
-let OsDefaultWallpaperArray;
-get(ref(db, `Users/obj/${window.userPath}/osDefaultWallpaper/obj`))
-.then((output)=>{
-    if (output.exists()) {
-        OsDefaultWallpaperArray = output.val()
-    }
-})
-
-let uploadedWallpaperArray;
-get(ref(db, `Users/obj/${window.userPath}/userUploadWallpaper/obj`))
-.then((output)=>{
-    if (output.exists()) {
-        uploadedWallpaperArray = output.val()
-    }
-})
+let applicationsArray = []
+let OsDefaultWallpaperArray = []
+let uploadedWallpaperArray = []
+if (usernameGet) {
+    get(ref(db, `Users/obj/${usernameGet}/appArray/obj`))
+    .then((output)=>{
+        if (output.exists()) {
+            applicationsArray = output.val() || []
+        }
+    })
+    get(ref(db, `Users/obj/${usernameGet}/osDefaultWallpaper/obj`))
+    .then((output)=>{
+        if (output.exists()) {
+            OsDefaultWallpaperArray = output.val() || []
+        }
+    })
+    get(ref(db, `Users/obj/${usernameGet}/userUploadWallpaper/obj`))
+    .then((output)=>{
+        if (output.exists()) {
+            uploadedWallpaperArray = output.val() || []
+        }
+    })
+}
 
 window.OsDefaultWallpaperMap = () =>{
     const OsParent = document.getElementById("os-wallpaper")
     OsParent.innerHTML = ""
+    OsDefaultWallpaperArray = OsDefaultWallpaperArray || []
     OsDefaultWallpaperArray.map((output,index)=>{
         OsParent.innerHTML += `
-            <img src="${output}" onclick="setWallpaper('${output}')">
+            <img src="${escHtml(safeImageSrc(output))}" onclick="setWallpaper('${escHtml(safeImageSrc(output))}')">
         `
     })
     OsParent.innerHTML +=`
         <label for="wallPaperUploadId"><img src="images/add.png" alt="" class="addImg"></label>
-        <input type="file" id="wallPaperUploadId" style="display:none;" accept="images/*" onchange="wallPaperUpload()"/>
+        <input type="file" id="wallPaperUploadId" style="display:none;" accept="image/*" onchange="wallPaperUpload()"/>
     `
 }
 
 window.uploadedWallpaperMap = () =>{
     const uploadWallpaperParent = document.getElementById("uploadWallpaper")
     uploadWallpaperParent.innerHTML = ""
+    uploadedWallpaperArray = uploadedWallpaperArray || []
     uploadedWallpaperArray.map((output,index)=>{
         uploadWallpaperParent.innerHTML += `
-            <img src="${output}" onclick="setWallpaper('${output}')">
+            <img src="${escHtml(safeImageSrc(output))}" onclick="setWallpaper('${escHtml(safeImageSrc(output))}')">
         `
     })
     if (uploadedWallpaperArray.length > 0) {
@@ -750,15 +825,20 @@ window.sideBarMap = () =>{
         <img src="appImages/optimization.png" alt="" id="settings" onclick="settings()">
         <img src="appImages/camera.png" id="camera">
     `
-    applicationsArray.map((output,index)=>{
-        if (output.Attributes[0].addToBar == true) {
+    ;(applicationsArray || []).forEach((output,index)=>{
+        const app = output || {}
+        const attrs = (app.Attributes && app.Attributes[0]) || {}
+        const appName = escHtml(app.name || "")
+        const appIcon = escHtml(safeImageSrc(app.icon))
+        const appLink = escHtml(safeUrl(attrs.openLink))
+        if (attrs.addToBar == true) {
             sideBarParent.innerHTML +=`
             <div>
             <section class="edit-icon-parent">
                 <img class="removeItem" src="images/edit.png" style='display:none;'>
-                <img class="removeItem" src="images/icon-close.svg" onclick='deleteBarApp(${index},"${output.name}")'>
+                <img class="removeItem" src="images/icon-close.svg" onclick='deleteBarApp(${index},"${appName}")'>
             </section>
-                <img src='${output.icon}' onclick='openApp("${output.Attributes[0].openLink}")'>
+                <img src='${appIcon}' onclick='openApp("${appLink}")'>
             </div>
         `
         }
@@ -782,20 +862,23 @@ window.allAppParentMap = () =>{
     appsFunction.style.overflow = "scroll"
     const allAppParent = document.getElementById("appArrayParent")
     allAppParent.innerHTML = ""
+    applicationsArray = applicationsArray || []
     applicationsArray.map((output,index)=>{
+        const app = output || {}
+        const attrs = (app.Attributes && app.Attributes[0]) || {}
         allAppParent.innerHTML += `
             <div tabindex="0" id="app${index}" class="blurItem app" onclick="selectOpt('app${index}')">
-                <img src="${output.icon}" alt="">
-                <p>${output.name}</p>
+                <img src="${escHtml(safeImageSrc(app.icon))}" alt="">
+                <p>${escHtml(app.name || "")}</p>
                 <div style="display:none;" class="edit-icon-parent">
                     <img src="images/edit.png" class="editIcon" onclick="editApp(${index})">
-                    <img src="images/icon-close.svg" onclick='deleteApp(${index},"${output.name}")' class="closeIcon">
+                    <img src="images/icon-close.svg" onclick='deleteApp(${index},"${escHtml(app.name || "")}")' class="closeIcon">
                 </div>
                 <div class="select" style="display:none;">
-                    <button onclick='openApp("${output.Attributes[0].openLink}")'>Open App</button>
+                    <button onclick='openApp("${escHtml(safeUrl(attrs.openLink))}")'>Open App</button>
                     <button class="removeItem" onclick="editApp(${index})">Edit App</button>
                     <button class="removeItem" onclick="addToBar(${index})">Add to bar</button>
-                    <button onClick="gitHubLink('${output.Attributes[0].gitHubLink}')">GitHub Link</button>
+                    <button onClick="gitHubLink('${escHtml(safeUrl(attrs.gitHubLink))}')">GitHub Link</button>
                     <button>App Details</button>
                 </div>
             </div>
@@ -922,14 +1005,21 @@ window.selectOpt = (e) =>{
 }
 
 window.openApp = (param) => {
+    const source = safeUrl(param)
+    if (!source) return
     const section = document.querySelector("#deselect")
     const header = document.querySelector(".headerOverall")
-    section.style.filter = "brightness(.4)"
-    section.style.pointerEvents = "none"
-    header.style.filter = "brightness(.4)"
-    header.style.pointerEvents = "none"
-    document.querySelector("body").innerHTML += `
-    <div class="browserApp">
+    if (section) {
+        section.style.filter = "brightness(.4)"
+        section.style.pointerEvents = "none"
+    }
+    if (header) {
+        header.style.filter = "brightness(.4)"
+        header.style.pointerEvents = "none"
+    }
+    const browserApp = document.createElement("div")
+    browserApp.className = "browserApp"
+    browserApp.innerHTML = `
         <div class="header">
             <img src="images/icon-close.svg" onclick="closeApp()">
         </div>
@@ -937,30 +1027,36 @@ window.openApp = (param) => {
             <div class='loader'>
                 <img src="backgroundImages/loader.png">
             </div>
-            <iframe src="${param}" frameborder="0" sandbox="allow-scripts allow-modals allow-same-origin"></iframe>
+            <iframe src="${escHtml(source)}" frameborder="0" sandbox="allow-scripts allow-modals allow-same-origin"></iframe>
         </div>
-    </div>
     `
-    document.querySelector("iframe").addEventListener("load", (e)=>{
+    document.body.appendChild(browserApp)
+    browserApp.querySelector("iframe").addEventListener("load", (e)=>{
         e.target.style.background = "black"
     })
     return;
 }
 
 window.closeApp = () =>{
-    document.querySelector("iframe").style.background = ""
-    document.querySelector(".browserApp").remove()
+    const browserApp = document.querySelector(".browserApp")
+    if (browserApp) browserApp.remove()
     const section = document.querySelector("#deselect")
     const header = document.querySelector(".headerOverall")
-    section.style.filter = "brightness(1)"
-    section.style.pointerEvents = ""
-    header.style.filter = "brightness(1)"
-    header.style.pointerEvents = ""
+    if (section) {
+        section.style.filter = "brightness(1)"
+        section.style.pointerEvents = ""
+    }
+    if (header) {
+        header.style.filter = "brightness(1)"
+        header.style.pointerEvents = ""
+    }
     return;
 }
 
 window.gitHubLink = (param) =>{
-    window.open(param)
+    const source = safeUrl(param)
+    if (!source) return
+    window.open(source, "_blank", "noopener,noreferrer")
 }
 
 
@@ -1519,35 +1615,27 @@ window.taskbarSize = async() =>{
     })
 }
 
-window.setWallpaper = async(params) =>{
-    document.querySelector("body").style.background = `url(${params})`
+window.applyWallpaper = (params) =>{
+    const source = safeImageSrc(params)
+    if (!source) return
+    document.querySelector("body").style.background = `url("${source}")`
     document.querySelector("body").style.backgroundSize = "cover"
-    let getItems;
-    await get(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`))
-        .then((output)=>{
-            if (output.exists()) {
-                getItems = output.val()
-            }
-        })
-    getItems.wallPaper = params
-    await set(ref(db, `Users/obj/${window.userPath}/TiluxOsObj`),{
-        obj: getItems
+}
+
+window.setWallpaper = async(params) =>{
+    const source = safeImageSrc(params)
+    if (!source) return
+    applyWallpaper(source)
+    await update(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`), {
+        wallPaper: source
     })
 }
 
 window.setWallpaperFit = async() =>{
     const setWallpaperFitId = document.getElementById("setWallpaperFitId")
     document.querySelector("body").style.backgroundSize = setWallpaperFitId.value
-    let getItems;
-    await get(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`))
-        .then((output)=>{
-            if (output.exists()) {
-                getItems = output.val()
-            }
-        })
-    getItems.wallPaperFit = setWallpaperFitId.value
-    await set(ref(db, `Users/obj/${window.userPath}/TiluxOsObj`),{
-        obj: getItems
+    await update(ref(db, `Users/obj/${window.userPath}/TiluxOsObj/obj`), {
+        wallPaperFit: setWallpaperFitId.value
     })
 }
 
@@ -1708,7 +1796,7 @@ window.restart = () =>{
 
 if(window.innerWidth < 1174){
     document.querySelector("body").innerHTML = `<div class="overall">
-                            <h1>Os is not available for mobile</h>
+                            <h1>Os is not available for mobile</h1>
                         </div>`
 }
 else{
